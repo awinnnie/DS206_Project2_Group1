@@ -7,17 +7,19 @@ Exit code 0 = success, 1 = pipeline failure, 2 = invalid arguments.
 """
 import argparse
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 DATE_FORMAT = "%Y-%m-%d"
 
 
 def valid_date(value: str) -> str:
-    """argparse type: accept only YYYY-MM-DD calendar dates."""
+    """argparse type: accept only canonical, real YYYY-MM-DD dates (e.g. 1998-01-02, not 1998-1-2)."""
     try:
-        datetime.strptime(value, DATE_FORMAT)
+        parsed = datetime.strptime(value, DATE_FORMAT)
     except ValueError:
         raise argparse.ArgumentTypeError(f"Invalid date '{value}'. Use YYYY-MM-DD.")
+    if parsed.date().isoformat() != value:
+        raise argparse.ArgumentTypeError(f"Invalid date '{value}'. Use zero-padded YYYY-MM-DD.")
     return value
 
 
@@ -30,7 +32,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--end_date", required=True, type=valid_date,
                         help="Last OrderDate of the fact ingestion window (YYYY-MM-DD, inclusive).")
     args = parser.parse_args(argv)
-    if args.start_date > args.end_date:
+    # Compare real dates, never strings
+    if date.fromisoformat(args.start_date) > date.fromisoformat(args.end_date):
         parser.error("--start_date must be on or before --end_date.")
     return args
 
