@@ -72,6 +72,25 @@ def _fact_keys(warehouse):
     return warehouse("SELECT OrderID_NK, ProductID_NK FROM dbo.FactOrders ORDER BY OrderID_NK, ProductID_NK")
 
 
+def _assert_fact_durable_keys(warehouse):
+    assert warehouse(
+        """
+        SELECT fact.OrderID_NK, fact.ProductID_NK
+        FROM dbo.FactOrders AS fact
+        LEFT JOIN dbo.DimCustomers AS customer
+            ON customer.CustomerID_TABLE_SK = fact.CustomerID_TABLE_SK_FK
+        LEFT JOIN dbo.DimProducts AS product
+            ON product.ProductID_TABLE_SK = fact.ProductID_TABLE_SK_FK
+        WHERE customer.CustomerID_TABLE_SK IS NULL
+           OR product.ProductID_TABLE_SK IS NULL
+           OR fact.CustomerID_DURABLE_SK_FK IS NULL
+           OR fact.ProductID_DURABLE_SK_FK IS NULL
+           OR fact.CustomerID_DURABLE_SK_FK <> customer.CustomerID_DURABLE_SK
+           OR fact.ProductID_DURABLE_SK_FK <> product.ProductID_DURABLE_SK
+        """
+    ) == []
+
+
 def _seed_workbook(path, lines, customer=None):
     """Keep original dimensions, replace order sheets in a temporary workbook."""
     workbook = load_workbook(WORKBOOK)
@@ -118,6 +137,7 @@ def test_workbook_load_and_rerun(warehouse):
     )
     assert len(expected) == 2155 and len({order_id for order_id, _ in expected}) == 830
     assert _fact_keys(warehouse) == expected
+    _assert_fact_durable_keys(warehouse)
     assert warehouse("SELECT COUNT(*) FROM dbo.fact_error") == [(0,)]
     assert warehouse("SELECT COUNT(*) FROM audit.staging_issues WHERE execution_id = ?", first) == [(0,)]
     assert warehouse(
@@ -135,6 +155,7 @@ def test_workbook_load_and_rerun(warehouse):
     before = warehouse("SELECT * FROM dbo.FactOrders ORDER BY OrderID_NK, ProductID_NK")
     second = _run_cli(warehouse)
     assert second != first
+    _assert_fact_durable_keys(warehouse)
     assert warehouse("SELECT * FROM dbo.FactOrders ORDER BY OrderID_NK, ProductID_NK") == before
     assert warehouse("SELECT COUNT(*) FROM dbo.fact_error") == [(0,)]
     changes = warehouse(
@@ -270,3 +291,113 @@ def test_group1_scd1_scd2_scd3_changes(warehouse, tmp_path, monkeypatch):
         FROM dbo.DimTerritories WHERE TerritoryID_NK = '01581'
         """
     ) == [(territory_key, "Test Territory", old_description)]
+
+
+def _append_fixture_row(sheet, **overrides):
+    headers = [cell.value for cell in sheet[1]]
+    assert overrides.keys() <= set(headers)
+    original = dict(zip(headers, (cell.value for cell in sheet[2])))
+    original.update(overrides)
+    sheet.append([original[column] for column in headers])
+
+
+def test_supplier_scd4_change_and_removal(warehouse, tmp_path, monkeypatch):
+    source = tmp_path / "suppliers.xlsx"
+    _seed_workbook(source, [2])
+    workbook = load_workbook(source)
+    supplier = 990001
+    suppliers = workbook["Suppliers"]
+    # Keep existing product references intact while testing a supplier's lifecycle.
+    _append_fixture_row(suppliers, SupplierID=supplier, CompanyName="Test Supplier")
+    workbook.save(source)
+    _run_workbook(warehouse, monkeypatch, source)
+
+    def current():
+        return warehouse(
+            """SELECT SupplierID_DURABLE_SK, CompanyName
+               FROM dbo.DimSuppliers_Current WHERE SupplierID_NK = ?""",
+            supplier,
+        )
+
+    def history():
+        return warehouse(
+            """SELECT SupplierID_TABLE_SK, SupplierID_DURABLE_SK, CompanyName,
+                      IsCurrent, ValidTo
+               FROM dbo.DimSuppliers_History WHERE SupplierID_NK = ?
+               ORDER BY SupplierID_TABLE_SK""",
+            supplier,
+        )
+
+    [(durable_key, company)] = current()
+    [(original_version, original_key, original_company, is_current, valid_to)] = history()
+    assert (original_key, original_company, is_current, valid_to) == (durable_key, company, True, None)
+
+    changed_company = "Test Supplier Updated"
+    _change_source(suppliers, supplier, "CompanyName", changed_company)
+    workbook.save(source)
+    _run_workbook(warehouse, monkeypatch, source)
+    assert current() == [(durable_key, changed_company)]
+    [old, new] = history()
+    assert old[:4] == (original_version, durable_key, company, False)
+    assert old[4] is not None
+    assert new[0] != original_version
+    assert new[1:] == (durable_key, changed_company, True, None)
+
+    suppliers.delete_rows(suppliers.max_row)
+    workbook.save(source)
+    _run_workbook(warehouse, monkeypatch, source)
+    assert current() == []
+    [closed_old, closed_new] = history()
+    assert closed_old == old
+    assert closed_new[:4] == (new[0], durable_key, changed_company, False)
+    assert closed_new[4] is not None
+
+
+def test_missing_employee_cascades_and_archives_facts(warehouse, tmp_path, monkeypatch):
+    source = tmp_path / "employee-removal.xlsx"
+    _seed_workbook(source, [2, 3])
+    workbook = load_workbook(source)
+    employee = 990001
+    control_order = SEED_ORDER + 1
+    employees = workbook["Employees"]
+    _append_fixture_row(employees, EmployeeID=employee, ReportsTo=None)
+    _append_fixture_row(workbook["Orders"], OrderID=control_order)
+    _change_source(workbook["Orders"], SEED_ORDER, "EmployeeID", employee)
+    _append_fixture_row(workbook["OrderDetails"], OrderID=control_order)
+    workbook.save(source)
+    _run_workbook(warehouse, monkeypatch, source)
+    assert _fact_keys(warehouse) == [(SEED_ORDER, 1), (SEED_ORDER, 2), (control_order, 1)]
+    _assert_fact_durable_keys(warehouse)
+
+    [(employee_key,)] = warehouse(
+        "SELECT EmployeeID_DURABLE_SK FROM dbo.DimEmployees WHERE EmployeeID_NK = ?",
+        employee,
+    )
+    fact_query = """SELECT FactOrders_SK, OrderID_NK, ProductID_NK, EmployeeID_DURABLE_SK_FK
+                    FROM dbo.FactOrders WHERE OrderID_NK = ? ORDER BY ProductID_NK"""
+    affected = warehouse(fact_query, SEED_ORDER)
+    assert len(affected) == 2 and all(row[3] == employee_key for row in affected)
+    control = warehouse(fact_query, control_order)
+    assert len(control) == 1 and control[0][3] != employee_key
+
+    # Leave the order lines in the source. Only the employee disappears.
+    employees.delete_rows(employees.max_row)
+    workbook.save(source)
+    _run_workbook(warehouse, monkeypatch, source)
+    assert warehouse(
+        "SELECT EmployeeID_DURABLE_SK FROM dbo.DimEmployees WHERE EmployeeID_NK = ?", employee
+    ) == []
+    assert warehouse(
+        "SELECT EmployeeID_DURABLE_SK FROM dbo.DimEmployees_deleted WHERE EmployeeID_NK = ?", employee
+    ) == [(employee_key,)]
+    assert warehouse(fact_query, SEED_ORDER) == []
+    assert warehouse(
+        """SELECT FactOrders_SK, OrderID_NK, ProductID_NK, EmployeeID_DURABLE_SK_FK
+           FROM dbo.FactOrders_deleted WHERE OrderID_NK = ? ORDER BY ProductID_NK""",
+        SEED_ORDER,
+    ) == affected
+    assert warehouse(fact_query, control_order) == control
+    assert warehouse(
+        "SELECT COUNT(*) FROM dbo.FactOrders_deleted WHERE OrderID_NK = ?", control_order
+    ) == [(0,)]
+    _assert_fact_durable_keys(warehouse)
