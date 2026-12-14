@@ -1,15 +1,17 @@
 /*
     dimensional_db_table_creation.sql
-    ORDER_DDS dimensional schema (Group 1). Restart-safe: objects are created only if missing.
+    ORDER_DDS dimensional schema (Group 1). Restart-safe: tables are created only if missing.
     Creates Dim_SOR, durable-key sequences, 8 dimensions, FactOrders (accumulating snapshot),
-    fact_error and the audit schema (pipeline_runs, task_logs, staging_issues).
+    fact_error, soft-delete archive tables with triggers, and the audit schema
+    (pipeline_runs, task_logs, staging_issues).
 
     Keys: *_TABLE_SK = row/version key, *_DURABLE_SK = stable entity key, *_NK = source natural key.
+    Facts store both TABLE_SK and DURABLE_SK for SCD2 dimensions (Customers, Products).
 
-    Provisional design choices:
-      [P1] DimSuppliers (SCD4) = current table + history table.
-      [P2] FKs are enforced only to dimensions that never delete rows (Customers, Products, Shippers, Dim_SOR);
-           links to Employees, Territories and Categories are not FK-enforced so source deletions are never blocked.
+    Design decisions:
+      - DimSuppliers (SCD4) = current table + history table, linked by SupplierID_DURABLE_SK.
+      - Deleting an employee or territory cascades to FactOrders; AFTER DELETE triggers move every
+        deleted employee, territory and fact row into *_deleted archive tables (soft delete).
 */
 USE ORDER_DDS;
 GO
@@ -81,7 +83,6 @@ BEGIN
         ValidTo               DATETIME2         NULL,
         IsCurrent             BIT               NOT NULL
     );
-    -- At most one current version per natural key
     CREATE UNIQUE INDEX UX_DimCustomers_NK_Current ON dbo.DimCustomers (CustomerID_NK) WHERE IsCurrent = 1;
     CREATE INDEX IX_DimCustomers_Durable ON dbo.DimCustomers (CustomerID_DURABLE_SK);
 END
@@ -108,7 +109,7 @@ BEGIN
         Extension             NVARCHAR(10)      NULL,
         Notes                 NVARCHAR(MAX)     NULL,
         ReportsTo_NK          INT               NULL,   -- manager natural key (one valid blank)
-        ReportsTo_DURABLE_SK  INT               NULL,   -- manager durable key; not FK-enforced [P2]
+        ReportsTo_DURABLE_SK  INT               NULL,   -- manager durable key (self-reference; SQL Server cannot cascade it, so no FK)
         PhotoPath             NVARCHAR(255)     NULL,
         SOR_SK                INT               NOT NULL CONSTRAINT FK_DimEmployees_SOR REFERENCES dbo.Dim_SOR (SOR_SK),
         staging_raw_id_nk     INT               NOT NULL
@@ -125,9 +126,9 @@ BEGIN
         ProductID_NK          INT               NOT NULL,
         ProductName           NVARCHAR(100)     NULL,
         SupplierID_NK         INT               NULL,
-        SupplierID_DURABLE_SK INT               NULL,       -- supplier linkage [P1]
+        SupplierID_DURABLE_SK INT               NULL,
         CategoryID_NK         INT               NULL,
-        CategoryID_DURABLE_SK INT               NULL,       -- not FK-enforced [P2]
+        CategoryID_DURABLE_SK INT               NULL,       -- no FK: a deleted category must not wipe product history
         QuantityPerUnit       NVARCHAR(50)      NULL,
         UnitPrice             DECIMAL(10,4)     NULL,
         UnitsInStock          INT               NULL,
@@ -174,7 +175,7 @@ BEGIN
 END
 GO
 
-/* ============================ DimSuppliers — SCD4 [P1]: current + history ============================ */
+/* ============================ DimSuppliers — SCD4: current + history ============================ */
 IF OBJECT_ID('dbo.DimSuppliers_Current', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.DimSuppliers_Current (
@@ -251,10 +252,12 @@ BEGIN
         OrderID_NK                INT               NOT NULL,
         ProductID_NK              INT               NOT NULL,
         CustomerID_TABLE_SK_FK    INT               NOT NULL CONSTRAINT FK_FactOrders_Customer REFERENCES dbo.DimCustomers (CustomerID_TABLE_SK),
+        CustomerID_DURABLE_SK_FK  INT               NOT NULL,   -- durable customer key (stable across SCD2 versions)
         ProductID_TABLE_SK_FK     INT               NOT NULL CONSTRAINT FK_FactOrders_Product  REFERENCES dbo.DimProducts (ProductID_TABLE_SK),
-        EmployeeID_DURABLE_SK_FK  INT               NOT NULL,   -- not FK-enforced: DimEmployees is SCD1 with delete [P2]
-        ShipperID_DURABLE_SK_FK   INT               NOT NULL CONSTRAINT FK_FactOrders_Shipper  REFERENCES dbo.DimShippers (ShipperID_DURABLE_SK),
-        TerritoryID_DURABLE_SK_FK INT               NOT NULL,   -- not FK-enforced: DimTerritories is SCD3 with delete [P2]
+        ProductID_DURABLE_SK_FK   INT               NOT NULL,   -- durable product key (stable across SCD2 versions)
+        EmployeeID_DURABLE_SK_FK  INT               NOT NULL CONSTRAINT FK_FactOrders_Employee  REFERENCES dbo.DimEmployees (EmployeeID_DURABLE_SK) ON DELETE CASCADE,
+        ShipperID_DURABLE_SK_FK   INT               NOT NULL CONSTRAINT FK_FactOrders_Shipper   REFERENCES dbo.DimShippers (ShipperID_DURABLE_SK),
+        TerritoryID_DURABLE_SK_FK INT               NOT NULL CONSTRAINT FK_FactOrders_Territory REFERENCES dbo.DimTerritories (TerritoryID_DURABLE_SK) ON DELETE CASCADE,
         OrderDate                 DATETIME          NOT NULL,
         RequiredDate              DATETIME          NULL,
         ShippedDate               DATETIME          NULL,
@@ -269,10 +272,12 @@ BEGIN
         Quantity                  INT               NULL,
         Discount                  DECIMAL(5,4)      NULL,
         SOR_SK                    INT               NOT NULL CONSTRAINT FK_FactOrders_SOR REFERENCES dbo.Dim_SOR (SOR_SK),
-        staging_raw_id_sk         INT               NOT NULL,   -- OrderDetails raw row (brief item 9)
+        staging_raw_id_sk         INT               NOT NULL,   -- OrderDetails raw row
         SnapshotDate              DATETIME2         NOT NULL CONSTRAINT DF_FactOrders_SnapshotDate DEFAULT SYSDATETIME(),
         CONSTRAINT UQ_FactOrders_Line UNIQUE (OrderID_NK, ProductID_NK)
     );
+    CREATE INDEX IX_FactOrders_CustomerDurable ON dbo.FactOrders (CustomerID_DURABLE_SK_FK);
+    CREATE INDEX IX_FactOrders_ProductDurable  ON dbo.FactOrders (ProductID_DURABLE_SK_FK);
 END
 GO
 
@@ -288,7 +293,9 @@ BEGIN
         ShipperID_NK              INT               NULL,
         TerritoryID_NK            NVARCHAR(5)       NULL,       -- text
         CustomerID_TABLE_SK_FK    INT               NULL,       -- resolved keys where available (no FKs)
+        CustomerID_DURABLE_SK_FK  INT               NULL,
         ProductID_TABLE_SK_FK     INT               NULL,
+        ProductID_DURABLE_SK_FK   INT               NULL,
         EmployeeID_DURABLE_SK_FK  INT               NULL,
         ShipperID_DURABLE_SK_FK   INT               NULL,
         TerritoryID_DURABLE_SK_FK INT               NULL,
@@ -307,11 +314,148 @@ BEGIN
         Discount                  DECIMAL(5,4)      NULL,
         ErrorReason               NVARCHAR(400)     NOT NULL,   -- one reason per missing dimension
         SOR_SK                    INT               NOT NULL CONSTRAINT FK_fact_error_SOR REFERENCES dbo.Dim_SOR (SOR_SK),
-        staging_raw_id            INT               NOT NULL,   -- OrderDetails raw row (brief item 10)
+        staging_raw_id            INT               NOT NULL,   -- OrderDetails raw row
         SnapshotDate              DATETIME2         NOT NULL CONSTRAINT DF_fact_error_SnapshotDate DEFAULT SYSDATETIME(),
         CONSTRAINT UQ_fact_error_Line UNIQUE (OrderID_NK, ProductID_NK)   -- one active error per grain
     );
 END
+GO
+
+/* ============================ Soft-delete archive tables ============================ */
+IF OBJECT_ID('dbo.DimEmployees_deleted', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.DimEmployees_deleted (
+        DeletedEmployee_SK    INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_DimEmployees_deleted PRIMARY KEY,
+        EmployeeID_DURABLE_SK INT               NOT NULL,
+        EmployeeID_NK         INT               NOT NULL,
+        LastName              NVARCHAR(50)      NULL,
+        FirstName             NVARCHAR(50)      NULL,
+        Title                 NVARCHAR(100)     NULL,
+        TitleOfCourtesy       NVARCHAR(25)      NULL,
+        BirthDate             DATETIME          NULL,
+        HireDate              DATETIME          NULL,
+        Address               NVARCHAR(200)     NULL,
+        City                  NVARCHAR(50)      NULL,
+        Region                NVARCHAR(50)      NULL,
+        PostalCode            NVARCHAR(20)      NULL,
+        Country               NVARCHAR(50)      NULL,
+        HomePhone             NVARCHAR(30)      NULL,
+        Extension             NVARCHAR(10)      NULL,
+        Notes                 NVARCHAR(MAX)     NULL,
+        ReportsTo_NK          INT               NULL,
+        ReportsTo_DURABLE_SK  INT               NULL,
+        PhotoPath             NVARCHAR(255)     NULL,
+        SOR_SK                INT               NOT NULL,
+        staging_raw_id_nk     INT               NOT NULL,
+        DeletedAt             DATETIME2         NOT NULL CONSTRAINT DF_DimEmployees_deleted_at DEFAULT SYSDATETIME()
+    );
+END
+GO
+
+IF OBJECT_ID('dbo.DimTerritories_deleted', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.DimTerritories_deleted (
+        DeletedTerritory_SK                INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_DimTerritories_deleted PRIMARY KEY,
+        TerritoryID_DURABLE_SK             INT               NOT NULL,
+        TerritoryID_NK                     NVARCHAR(5)       NOT NULL,
+        TerritoryDescription               NVARCHAR(100)     NULL,
+        TerritoryDescription_Prev1         NVARCHAR(100)     NULL,
+        TerritoryDescription_Prev1_ValidTo DATETIME2         NULL,
+        TerritoryCode                      NVARCHAR(10)      NULL,
+        RegionID_NK                        INT               NULL,
+        RegionID_DURABLE_SK                INT               NULL,
+        SOR_SK                             INT               NOT NULL,
+        staging_raw_id_nk                  INT               NOT NULL,
+        DeletedAt                          DATETIME2         NOT NULL CONSTRAINT DF_DimTerritories_deleted_at DEFAULT SYSDATETIME()
+    );
+END
+GO
+
+IF OBJECT_ID('dbo.FactOrders_deleted', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.FactOrders_deleted (
+        DeletedFact_SK            INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_FactOrders_deleted PRIMARY KEY,
+        FactOrders_SK             INT               NOT NULL,
+        OrderID_NK                INT               NOT NULL,
+        ProductID_NK              INT               NOT NULL,
+        CustomerID_TABLE_SK_FK    INT               NOT NULL,
+        CustomerID_DURABLE_SK_FK  INT               NOT NULL,
+        ProductID_TABLE_SK_FK     INT               NOT NULL,
+        ProductID_DURABLE_SK_FK   INT               NOT NULL,
+        EmployeeID_DURABLE_SK_FK  INT               NOT NULL,
+        ShipperID_DURABLE_SK_FK   INT               NOT NULL,
+        TerritoryID_DURABLE_SK_FK INT               NOT NULL,
+        OrderDate                 DATETIME          NOT NULL,
+        RequiredDate              DATETIME          NULL,
+        ShippedDate               DATETIME          NULL,
+        Freight                   DECIMAL(10,2)     NULL,
+        ShipName                  NVARCHAR(100)     NULL,
+        ShipAddress               NVARCHAR(200)     NULL,
+        ShipCity                  NVARCHAR(50)      NULL,
+        ShipRegion                NVARCHAR(50)      NULL,
+        ShipPostalCode            NVARCHAR(20)      NULL,
+        ShipCountry               NVARCHAR(50)      NULL,
+        UnitPrice                 DECIMAL(10,4)     NULL,
+        Quantity                  INT               NULL,
+        Discount                  DECIMAL(5,4)      NULL,
+        SOR_SK                    INT               NOT NULL,
+        staging_raw_id_sk         INT               NOT NULL,
+        SnapshotDate              DATETIME2         NOT NULL,
+        DeletedAt                 DATETIME2         NOT NULL CONSTRAINT DF_FactOrders_deleted_at DEFAULT SYSDATETIME()
+    );
+END
+GO
+
+/* ============================ Soft-delete triggers (also fire for cascaded fact deletes) ============================ */
+CREATE OR ALTER TRIGGER dbo.trg_DimEmployees_AfterDelete
+ON dbo.DimEmployees
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.DimEmployees_deleted
+        (EmployeeID_DURABLE_SK, EmployeeID_NK, LastName, FirstName, Title, TitleOfCourtesy, BirthDate, HireDate,
+         Address, City, Region, PostalCode, Country, HomePhone, Extension, Notes, ReportsTo_NK, ReportsTo_DURABLE_SK,
+         PhotoPath, SOR_SK, staging_raw_id_nk)
+    SELECT EmployeeID_DURABLE_SK, EmployeeID_NK, LastName, FirstName, Title, TitleOfCourtesy, BirthDate, HireDate,
+           Address, City, Region, PostalCode, Country, HomePhone, Extension, Notes, ReportsTo_NK, ReportsTo_DURABLE_SK,
+           PhotoPath, SOR_SK, staging_raw_id_nk
+    FROM deleted;
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_DimTerritories_AfterDelete
+ON dbo.DimTerritories
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.DimTerritories_deleted
+        (TerritoryID_DURABLE_SK, TerritoryID_NK, TerritoryDescription, TerritoryDescription_Prev1,
+         TerritoryDescription_Prev1_ValidTo, TerritoryCode, RegionID_NK, RegionID_DURABLE_SK, SOR_SK, staging_raw_id_nk)
+    SELECT TerritoryID_DURABLE_SK, TerritoryID_NK, TerritoryDescription, TerritoryDescription_Prev1,
+           TerritoryDescription_Prev1_ValidTo, TerritoryCode, RegionID_NK, RegionID_DURABLE_SK, SOR_SK, staging_raw_id_nk
+    FROM deleted;
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_FactOrders_AfterDelete
+ON dbo.FactOrders
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.FactOrders_deleted
+        (FactOrders_SK, OrderID_NK, ProductID_NK, CustomerID_TABLE_SK_FK, CustomerID_DURABLE_SK_FK,
+         ProductID_TABLE_SK_FK, ProductID_DURABLE_SK_FK, EmployeeID_DURABLE_SK_FK, ShipperID_DURABLE_SK_FK,
+         TerritoryID_DURABLE_SK_FK, OrderDate, RequiredDate, ShippedDate, Freight, ShipName, ShipAddress, ShipCity,
+         ShipRegion, ShipPostalCode, ShipCountry, UnitPrice, Quantity, Discount, SOR_SK, staging_raw_id_sk, SnapshotDate)
+    SELECT FactOrders_SK, OrderID_NK, ProductID_NK, CustomerID_TABLE_SK_FK, CustomerID_DURABLE_SK_FK,
+           ProductID_TABLE_SK_FK, ProductID_DURABLE_SK_FK, EmployeeID_DURABLE_SK_FK, ShipperID_DURABLE_SK_FK,
+           TerritoryID_DURABLE_SK_FK, OrderDate, RequiredDate, ShippedDate, Freight, ShipName, ShipAddress, ShipCity,
+           ShipRegion, ShipPostalCode, ShipCountry, UnitPrice, Quantity, Discount, SOR_SK, staging_raw_id_sk, SnapshotDate
+    FROM deleted;
+END;
 GO
 
 /* ============================ Audit schema ============================ */
