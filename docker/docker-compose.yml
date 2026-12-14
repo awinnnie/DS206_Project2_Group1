@@ -1,0 +1,44 @@
+name: ds206-project2-group1
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in the local .env file}
+    ports:
+      - "127.0.0.1:${SQL_SERVER_PORT:-1433}:1433"
+    volumes:
+      - mssql_data:/var/opt/mssql
+
+  db-init:
+    # Reuse the SQL Server image for its ODBC sqlcmd client.
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      sqlserver:
+        condition: service_started
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in the local .env file}
+      SQL_SERVER_HOST: sqlserver
+    volumes:
+      - ../infrastructure_initiation:/usr/src/infrastructure_initiation:ro
+      - ./init_db.sh:/usr/src/init_db.sh:ro
+    entrypoint: ["/bin/bash", "/usr/src/init_db.sh"]
+
+  pipeline:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in the local .env file}
+      SQL_SERVER_HOST: sqlserver
+    volumes:
+      - ..:/app:ro
+      - ../logs:/app/logs
+
+volumes:
+  mssql_data:

@@ -1,0 +1,5 @@
+# The image installs dependencies. Compose mounts the project at runtime.
+**
+!requirements.txt
+!docker/
+!docker/Dockerfile
