@@ -56,11 +56,11 @@ def _run_cli(warehouse):
 
 
 def _run_workbook(warehouse, monkeypatch, workbook):
-    from pipeline_dimensional_data import config
+    from pipeline_dimensional_data import tasks
     from pipeline_dimensional_data.flow import DimensionalDataFlow
 
     with monkeypatch.context() as override:
-        override.setattr(config, "RAW_DATA_FILE", workbook)
+        override.setattr(tasks, "RAW_DATA_FILE", workbook)
         result = DimensionalDataFlow().exec(START, END)
     assert result["success"] is True, result
     execution_id = str(result["execution_id"])

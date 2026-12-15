@@ -146,8 +146,8 @@ class EmployeeRow(_StagingModel):
 class OrderDetailRow(_StagingModel):
     OrderID: KeyInt
     ProductID: KeyInt
-    UnitPrice: Price = None
-    Quantity: CountOrNone = None
+    UnitPrice: Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=4)]
+    Quantity: Annotated[int, Field(gt=0, le=_INT_MAX)]
     Discount: DiscountRate = None
 
 
