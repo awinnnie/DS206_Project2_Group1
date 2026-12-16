@@ -107,6 +107,21 @@ docker compose --env-file .env -f docker/docker-compose.yml -p ds206-it-workbook
 
 The integration suites check the full workbook and rerun, quarantine, error repair, SCD1–3 changes, Supplier current/history, Employee and Territory cascade and archive behavior, date-window isolation, and rollback of the fact/error transaction.
 
-## Power BI bonus
+## Power BI dashboard (bonus)
 
-The Power BI deliverable belongs in `dashboard/`. Load the workbook through the pipeline before refreshing the report. In Power BI Desktop, connect to the SQL Server host and published port, select `ORDER_DDS`, and refresh against the dimensional warehouse.
+File: `dashboard/group1_dashboard.pbix`
+
+**Source:** the dimensional database produced by this pipeline (not the source Excel file).
+- Server: `127.0.0.1,1433` (the Docker SQL Server container)
+- Database: `ORDER_DDS`
+- Tables: `FactOrders`, `DimCustomers`, `DimProducts`, `DimCategories`, `DimEmployees`, `DimShippers`, `DimSuppliers_Current`, `DimTerritories`, `DimRegion` (no Power Query transformations)
+- Authentication: SQL Server login `sa`, password = your local `MSSQL_SA_PASSWORD` from `.env` (never stored in the repo)
+
+**To refresh:** run the pipeline (`./run_pipeline.sh`), keep the `sqlserver` container running, open the `.pbix`, then Home → Refresh. If prompted, enter credentials under Database authentication.
+
+**Model notes**
+- `FactOrders` → `DimCustomers` / `DimProducts` join on `*_TABLE_SK` (SCD2 "as was" version at order time); `*_DURABLE_SK` is also stored on the fact for "as is" / lifetime analysis (e.g. `Customer Count` uses the customer durable key so versions are not double-counted).
+- `DimDate` is a DAX calendar table (1996–1998, `DateKey` = YYYYMMDD) marked as the date table and related to `FactOrders[OrderDate]`.
+- `Total Freight` is summed once per order because freight is stored at order level but repeated on each order line.
+
+**Pages:** *Sales Overview* (sales trend vs prior year, category, time-intelligence table, top 10 countries) and *Operations* (freight by shipper, orders by region, employee performance, discounted/bulk sales). Each page has two slicers and a Reset All Slicers button; right-click a category on page 1 → Drill through → Operations.
